@@ -236,11 +236,151 @@ enum GoogleJapaneseInputTools {
     }
 }
 
+/// 入力位置（キャレット）の画面座標をアクセシビリティ API で取得する。
+/// アクセシビリティ権限がない場合や、位置を返さないアプリでは nil を返す。
+enum CaretLocator {
+    static var isTrusted: Bool { AXIsProcessTrusted() }
+
+    /// システム設定の許可ダイアログを出す（許可済みなら何もしない）。
+    static func requestPermission() {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+    }
+
+    static func caretRect() -> NSRect? {
+        guard isTrusted else { return nil }
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.2) // 応答しないアプリで固まらないように
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+        let element = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(element, 0.2)
+        var range: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &range) == .success,
+              let range else { return nil }
+        var bounds: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(element, kAXBoundsForRangeParameterizedAttribute as CFString, range, &bounds) == .success,
+              let bounds, CFGetTypeID(bounds) == AXValueGetTypeID() else { return nil }
+        var rect = CGRect.zero
+        guard AXValueGetValue(bounds as! AXValue, .cgRect, &rect), rect.origin != .zero || rect.size != .zero else { return nil }
+        // AX はメイン画面の左上が原点。Cocoa（左下が原点）に変換する。
+        guard let primary = NSScreen.screens.first else { return nil }
+        return NSRect(x: rect.minX, y: primary.frame.maxY - rect.maxY, width: rect.width, height: rect.height)
+    }
+}
+
+/// 切り替え時に一瞬だけ表示する HUD。フォーカスやクリックは奪わない。
+final class SwitchIndicator {
+    private let panel: NSPanel
+    private let label = NSTextField(labelWithString: "")
+    private var hideWorkItem: DispatchWorkItem?
+
+    init() {
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 100, height: 60),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        panel.isFloatingPanel = true
+        panel.level = .statusBar
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = true
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+
+        let background = NSVisualEffectView()
+        background.material = .hudWindow
+        background.blendingMode = .behindWindow
+        background.state = .active
+        background.wantsLayer = true
+        background.layer?.cornerRadius = 12
+        background.layer?.masksToBounds = true
+        panel.contentView = background
+
+        label.font = .systemFont(ofSize: 30, weight: .semibold)
+        label.alignment = .center
+        background.addSubview(label)
+    }
+
+    /// caret が渡されたらその下に、なければマウスのある画面の下寄り中央に表示する。
+    func show(_ text: String, below caret: NSRect?) {
+        label.stringValue = text
+        label.sizeToFit()
+        let padding = NSSize(width: 24, height: 12)
+        let size = NSSize(width: max(label.frame.width + padding.width * 2, 88), height: label.frame.height + padding.height * 2)
+        label.frame.origin = NSPoint(x: (size.width - label.frame.width) / 2, y: (size.height - label.frame.height) / 2)
+
+        var origin: NSPoint
+        let screen: NSScreen?
+        if let caret {
+            origin = NSPoint(x: caret.minX - 8, y: caret.minY - size.height - 8)
+            screen = NSScreen.screens.first { $0.frame.intersects(caret) } ?? NSScreen.main
+        } else {
+            let mouse = NSEvent.mouseLocation
+            screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+            let frame = screen?.visibleFrame ?? .zero
+            origin = NSPoint(x: frame.midX - size.width / 2, y: frame.minY + frame.height * 0.2)
+        }
+        if let visible = screen?.visibleFrame { // 画面外にはみ出さないように
+            origin.x = min(max(origin.x, visible.minX + 4), visible.maxX - size.width - 4)
+            origin.y = min(max(origin.y, visible.minY + 4), visible.maxY - size.height - 4)
+        }
+        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+
+        hideWorkItem?.cancel()
+        panel.alphaValue = 1
+        panel.orderFrontRegardless()
+        let panel = self.panel
+        let work = DispatchWorkItem {
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.25
+                panel.animator().alphaValue = 0
+            }, completionHandler: {
+                // フェード中に次の表示が始まっていたら隠さない
+                if panel.alphaValue == 0 { panel.orderOut(nil) }
+            })
+        }
+        hideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
+    }
+}
+
+/// 句読点切り替えのグローバルショートカット。⌘. はシステムの「キャンセル」と衝突するため使わない。
+enum HotKeyOption: String, CaseIterable {
+    case optionCommand, controlOptionCommand, disabled
+
+    var title: String {
+        switch self {
+        case .optionCommand: return "⌥⌘."
+        case .controlOptionCommand: return "⌃⌥⌘."
+        case .disabled: return "なし"
+        }
+    }
+    var carbonModifiers: UInt32? {
+        switch self {
+        case .optionCommand: return UInt32(cmdKey | optionKey)
+        case .controlOptionCommand: return UInt32(cmdKey | optionKey | controlKey)
+        case .disabled: return nil
+        }
+    }
+    var menuModifiers: NSEvent.ModifierFlags {
+        switch self {
+        case .optionCommand: return [.command, .option]
+        case .controlOptionCommand: return [.command, .option, .control]
+        case .disabled: return []
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let client = MozcConfigClient()
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private let showInputModeKey = "ShowInputMode"
+    private let showIndicatorKey = "ShowSwitchIndicator"
+    private let indicatorAtCaretKey = "ShowIndicatorAtCaret"
+    private let indicator = SwitchIndicator()
+    private let hotKeyOptionKey = "HotKeyOption"
     private var isApplying = false
     private var punctuation: Punctuation?
     private var inputStatus: InputStatus?
@@ -250,6 +390,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
 
+    private var showIndicator: Bool {
+        get { UserDefaults.standard.object(forKey: showIndicatorKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: showIndicatorKey) }
+    }
+    private var indicatorAtCaret: Bool {
+        get { UserDefaults.standard.bool(forKey: indicatorAtCaretKey) }
+        set { UserDefaults.standard.set(newValue, forKey: indicatorAtCaretKey) }
+    }
+
+    private var hotKeyOption: HotKeyOption {
+        get { UserDefaults.standard.string(forKey: hotKeyOptionKey).flatMap(HotKeyOption.init(rawValue:)) ?? .optionCommand }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: hotKeyOptionKey) }
+    }
+
     private var showInputMode: Bool {
         get { UserDefaults.standard.object(forKey: showInputModeKey) as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: showInputModeKey) }
@@ -257,7 +411,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        statusItem.button?.toolTip = "入力ソースと句読点（⌘. で句読点を切り替え）"
+        updateToolTip()
         statusItem.button?.imagePosition = .imageLeading
         menu.delegate = self; statusItem.menu = menu
         registerHotKey()
@@ -294,9 +448,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshGeneration += 1
         let generation = refreshGeneration
         let client = self.client
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let value = try? client.currentPunctuation()
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.async {
                 guard let self, generation == self.refreshGeneration, !self.isApplying else { return }
                 self.punctuation = value
                 self.refreshUI()
@@ -350,7 +504,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menuItem.state = item == punctuation ? .on : .off; menuItem.isEnabled = !isApplying
             menuItem.indentationLevel = 1; menu.addItem(menuItem)
         }
-        let shortcut = NSMenuItem(title: "句読点を切り替え（⌘.）", action: #selector(togglePunctuation), keyEquivalent: "")
+        let hotKey = hotKeyOption
+        let shortcut = NSMenuItem(title: "句読点を切り替え", action: #selector(togglePunctuation),
+                                  keyEquivalent: hotKey == .disabled ? "" : ".")
+        shortcut.keyEquivalentModifierMask = hotKey.menuModifiers
         shortcut.target = self; shortcut.isEnabled = !isApplying; shortcut.indentationLevel = 1; menu.addItem(shortcut)
         if current?.isGoogleJapaneseInput ?? false {
             let tools = GoogleJapaneseInputTools.available()
@@ -372,6 +529,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 4. このアプリの設定
         let showMode = NSMenuItem(title: "メニューバーに入力ソースも表示", action: #selector(toggleShowInputMode), keyEquivalent: "")
         showMode.target = self; showMode.state = showInputMode ? .on : .off; menu.addItem(showMode)
+        let hotKeyMenu = NSMenu()
+        for option in HotKeyOption.allCases {
+            let item = NSMenuItem(title: option.title, action: #selector(selectHotKey(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = option.rawValue
+            item.state = option == hotKey ? .on : .off; hotKeyMenu.addItem(item)
+        }
+        let hotKeyItem = NSMenuItem(title: "句読点切り替えのショートカット", action: nil, keyEquivalent: "")
+        hotKeyItem.submenu = hotKeyMenu; menu.addItem(hotKeyItem)
+        let showHUD = NSMenuItem(title: "切り替え時にインジケーターを表示", action: #selector(toggleShowIndicator), keyEquivalent: "")
+        showHUD.target = self; showHUD.state = showIndicator ? .on : .off; menu.addItem(showHUD)
+        let needsPermission = indicatorAtCaret && !CaretLocator.isTrusted
+        let atCaret = NSMenuItem(title: needsPermission ? "インジケーターを入力位置の近くに表示（権限が必要）" : "インジケーターを入力位置の近くに表示",
+                                 action: #selector(toggleIndicatorAtCaret), keyEquivalent: "")
+        atCaret.target = self; atCaret.state = indicatorAtCaret ? (needsPermission ? .mixed : .on) : .off
+        atCaret.isEnabled = showIndicator; atCaret.indentationLevel = 1; menu.addItem(atCaret)
         menu.addItem(NSMenuItem(title: "Google Punctuation Menu を終了", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
 
@@ -398,13 +570,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshGeneration += 1 // 実行中の読み直し結果は捨てる
         refreshUI()
         let client = self.client
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result { try work(client) }
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.async {
                 guard let self else { return }
                 self.isApplying = false
                 switch result {
-                case .success(let value): self.punctuation = value
+                case .success(let value):
+                    self.punctuation = value
+                    self.showSwitchIndicator(value)
                 case .failure(let error):
                     self.showAlert(title: "設定を適用できませんでした",
                                    message: error.localizedDescription + "\nGoogle 日本語入力が有効になっていることを確認してください。")
@@ -414,6 +588,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
     @objc private func toggleShowInputMode() { showInputMode.toggle(); refreshUI() }
+    @objc private func toggleShowIndicator() { showIndicator.toggle(); refreshUI() }
+    @objc private func toggleIndicatorAtCaret() {
+        indicatorAtCaret.toggle()
+        if indicatorAtCaret && !CaretLocator.isTrusted {
+            showAlert(title: "アクセシビリティ権限が必要です",
+                      message: "入力位置を取得するために、システム設定 > プライバシーとセキュリティ > アクセシビリティ で Google Punctuation Menu を許可してください。許可するまでは画面下寄りの中央に表示します。")
+            CaretLocator.requestPermission()
+        }
+        refreshUI()
+    }
+    private func showSwitchIndicator(_ value: Punctuation) {
+        guard showIndicator else { return }
+        indicator.show(value.title, below: indicatorAtCaret ? CaretLocator.caretRect() : nil)
+    }
     @objc private func showCharacterPalette() { NSApp.orderFrontCharacterPalette(nil) }
     @objc private func openKeyboardSettings() {
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Library/PreferencePanes/Keyboard.prefPane"))
@@ -421,6 +609,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openTool(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL else { return }
         NSWorkspace.shared.open(url)
+    }
+    @objc private func selectHotKey(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let option = HotKeyOption(rawValue: raw) else { return }
+        hotKeyOption = option
+        if !applyHotKey() {
+            showAlert(title: "ショートカットを登録できませんでした",
+                      message: "\(option.title) は他のアプリで使われている可能性があります。別のショートカットを選んでください。")
+        }
+        refreshUI()
+    }
+    private func updateToolTip() {
+        let hotKey = hotKeyOption
+        statusItem.button?.toolTip = hotKey == .disabled ? "入力ソースと句読点" : "入力ソースと句読点（\(hotKey.title) で句読点を切り替え）"
     }
     private func registerHotKey() {
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -430,9 +631,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let delegate = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
             DispatchQueue.main.async { delegate.togglePunctuation() }; return noErr
         }, 1, &eventType, userData, &eventHandler)
+        if !applyHotKey() { NSLog("GooglePunctuationMenu: \(hotKeyOption.title) の登録に失敗しました") }
+    }
+    /// 現在の設定でショートカットを登録し直す。成功（または「なし」）なら true。
+    @discardableResult
+    private func applyHotKey() -> Bool {
+        if let hotKeyRef { UnregisterEventHotKey(hotKeyRef); self.hotKeyRef = nil }
+        updateToolTip()
+        guard let modifiers = hotKeyOption.carbonModifiers else { return true }
         let hotKeyID = EventHotKeyID(signature: OSType(0x47504D31), id: 1)
-        let status = RegisterEventHotKey(UInt32(kVK_ANSI_Period), UInt32(cmdKey), hotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef)
-        if status != noErr { NSLog("GooglePunctuationMenu: ⌘. の登録に失敗しました (\(status))") }
+        let status = RegisterEventHotKey(UInt32(kVK_ANSI_Period), modifiers, hotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef)
+        return status == noErr
     }
     private func showAlert(title: String, message: String) {
         let alert = NSAlert(); alert.messageText = title; alert.informativeText = message; alert.alertStyle = .warning; alert.runModal()
